@@ -1,12 +1,13 @@
 from __future__ import annotations
-from .common import *
-from .common import (
-    DETAIL_MSG,
-    txt,
-)
-from .discovery import (
-    scan_lan,
-)
+
+import json
+import os
+import re
+import sys
+import urllib.parse
+
+from .common import DETAIL_MSG, txt
+from .discovery import scan_lan
 
 # --------------------------------------------------------------------------
 # Rendus
@@ -98,21 +99,29 @@ def frigate_parts(rep, user, name, password=None, show_secrets=False):
     sub = vids[-1] if len(vids) > 1 else None
     # JSON strings are valid YAML double-quoted scalars and correctly escape \", \\,
     # tabulations et caractères de contrôle issus d'une URI ou d'un nom fourni.
-    yaml_scalar = lambda value: json.dumps(str(value), ensure_ascii=False)
-    comment_text = lambda value: re.sub(r"[\r\n\x00-\x1f]+", " ", str(value or " ")).strip()
-    streams = [f'    {yaml_scalar(name + "_main")}:', f'      - {yaml_scalar(with_creds(main))}']
+    def yaml_scalar(value):
+        return json.dumps(str(value), ensure_ascii=False)
+
+    def comment_text(value):
+        return re.sub(r"[\r\n\x00-\x1f]+", " ", str(value or " ")).strip()
+
+    # Les expressions sont calculées avant les f-strings : les guillemets imbriqués ne sont
+    # valides qu'à partir de Python 3.12 (PEP 701), alors que le programme vise Python 3.8+.
+    restream = "rtsp://127.0.0.1:8554/" + name
+    path_main, path_sub = yaml_scalar(restream + "_main"), yaml_scalar(restream + "_sub")
+    streams = [f"    {yaml_scalar(name + '_main')}:", f"      - {yaml_scalar(with_creds(main))}"]
     if sub:
-        streams += [f'    {yaml_scalar(name + "_sub")}:', f'      - {yaml_scalar(with_creds(sub))}']
+        streams += [f"    {yaml_scalar(name + '_sub')}:", f"      - {yaml_scalar(with_creds(sub))}"]
     mv = main["video"]
     cam = [f"  {yaml_scalar(name)}:", "    ffmpeg:", "      inputs:"]
     if sub:
-        cam += [f"        - path: {yaml_scalar("rtsp://127.0.0.1:8554/" + name + "_main")}",
+        cam += [f"        - path: {path_main}",
                 "          input_args: preset-rtsp-restream", "          roles: [record]",
-                f"        - path: {yaml_scalar("rtsp://127.0.0.1:8554/" + name + "_sub")}",
+                f"        - path: {path_sub}",
                 "          input_args: preset-rtsp-restream", "          roles: [detect]"]
         dv = sub["video"]
     else:
-        cam += [f"        - path: {yaml_scalar("rtsp://127.0.0.1:8554/" + name + "_main")}",
+        cam += [f"        - path: {path_main}",
                 "          input_args: preset-rtsp-restream", "          roles: [detect, record]"]
         dv = mv
     cam += ["    detect:", f"      width: {dv['width']}", f"      height: {dv['height']}",
@@ -222,6 +231,8 @@ def render_scan_text(res):
         st = d.get("detail_status")
         if st in DETAIL_MSG:
             L.append(f"  Détails       : {DETAIL_MSG[st]}")
+            if st == "collect_error" and d.get("detail_message"):
+                L.append(f"                  {d['detail_message']}")
         if d["kind"] == "RTSP seul":
             L.append("  Remarque      : pas d'ONVIF détecté ; le chemin RTSP du flux est à renseigner manuellement "
                      "(voir la documentation du fabricant).")
@@ -237,6 +248,8 @@ def scan_json(res):
     for d in out["devices"]:
         if d.get("details"):
             d["details"].pop("raw", None)
+            for stream in d["details"].get("streams", []):
+                stream.pop("rtsp_uri_raw", None)  # URI en clair : jamais dans une sortie
     return json.dumps(out, indent=2, ensure_ascii=False)
 
 

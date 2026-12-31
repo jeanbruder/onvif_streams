@@ -1,112 +1,32 @@
 from __future__ import annotations
+
+import argparse
+import getpass
+import ipaddress
+import json
+import os
+import re
+import sys
+
 from . import common
-from .common import *
-from .capabilities import (
-    _category_for_detection,
-    _collect_event_topics,
-    _event_subscription_test,
-    _find_service,
-    _rtsp_credentials_for_target,
-    _rtsp_request,
-    _sdp_summary,
-    _service_map,
-    _soap_test,
-    render_test_report,
-    run_capability_tests,
-    test_audio,
-    test_events_and_detection,
-    test_imaging,
-    test_network,
-    test_ptz,
-    test_result,
-    test_video,
-)
+from .capabilities import render_test_report, run_capability_tests
 from .common import (
     Client,
     DEFAULT_SCAN_PORTS,
-    DETAIL_MSG,
     MAX_AUTH_FAILURES,
-    MEDIA1_NS,
-    MEDIA2_NS,
-    NS,
-    OUI_FILES,
     OnvifError,
     OnvifHttpNotFoundError,
-    REPAIRED,
-    RTSP_PORTS,
-    SHOW_SECRETS,
-    TEST_STATUS,
-    TLS_PORTS,
-    UTC,
-    WEB_PORTS,
-    WSD_ADDR,
-    _OUI,
-    _OUI_LOADED,
-    _SECRET_PARAM,
-    _SKIP_IFACE,
     __version__,
-    _url_port,
-    aslist,
-    clean_uri,
-    envelope,
     fmt_host,
-    g,
-    make_insecure_ctx,
-    mask_secrets,
     port_number,
-    posfloat,
     positive_float,
     positive_int,
-    rehost,
-    strip,
-    to_py,
-    tofloat,
-    toint,
     txt,
     worker_count,
-    wsse_header,
 )
-from .discovery import (
-    _load_oui,
-    analyze_host,
-    check_access,
-    classify,
-    device_details,
-    discover,
-    http_banner,
-    in_container,
-    local_interfaces,
-    parse_ports,
-    parse_probe_matches,
-    probe_url,
-    read_arp,
-    resolve_targets,
-    rtsp_probe,
-    scan_lan,
-    tcp_scan,
-    tcp_state,
-    vendor_of,
-    wsd_probes,
-)
-from .inventory import (
-    collect,
-    get_snapshot,
-    get_uri_media1,
-    get_uri_media2,
-    normalize_media1,
-    normalize_media2,
-    protect_uri,
-    safe,
-)
+from .discovery import check_access, discover
+from .inventory import collect
 from .management import (
-    _bool_text,
-    _first_dict,
-    _flatten,
-    _host_xml,
-    _service_inventory,
-    _service_write_hint,
-    _write_operation,
-    _xml,
     change_onvif_password,
     configuration_inventory,
     configure_dns,
@@ -117,31 +37,44 @@ from .management import (
     factory_reset,
     render_configuration_table,
 )
-from .reports import write_html_report
 from .rendering import (
     check_output_path,
-    device_model,
-    frigate_header,
-    frigate_parts,
-    frigate_scan_yaml,
     frigate_yaml,
-    render_scan_text,
     render_text,
     run_scan,
-    scan_json,
-    streams_summary,
     write_output,
 )
+from .reports import write_html_report
 
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
 def main():
+    """Point d'entrée : exécute la commande et transforme les erreurs attendues en messages clairs."""
+    try:
+        return _main()
+    except OnvifHttpNotFoundError as exc:
+        print("\nERREUR HTTP 404 : l'endpoint ONVIF n'a pas été trouvé.", file=sys.stderr)
+        print(f"Requête concernée : {exc}", file=sys.stderr)
+        print("L'opération est interrompue pour éviter de produire un résultat incomplet.", file=sys.stderr)
+        print("Vérifier le port TCP ONVIF de la caméra, puis relancer en le précisant avec -p PORT "
+              f"(exemple : python3 {os.path.basename(sys.argv[0])} ADRESSE -p 8899 -u UTILISATEUR).", file=sys.stderr)
+        return 2
+    except (OnvifError, ValueError) as exc:
+        print(f"Erreur : {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\nInterrompu.", file=sys.stderr)
+        return 130
+
+
+def _main():
     ap = argparse.ArgumentParser(
         description="Interroge une caméra ONVIF (flux, codecs, URI RTSP...) ou recherche les caméras du réseau local.")
     ap.add_argument("host", nargs="?", help="IP ou nom d'hôte de la caméra")
     ap.add_argument("-p", "--port", type=port_number, default=None,
-                     help="port TCP du service ONVIF (si omis : 80 ; selon la caméra, souvent 8000, 8080, 8899, 2020...)")
+                     help="port TCP du service ONVIF (si omis : 80, ou 443 avec --https ; selon la caméra, "
+                          "souvent 8000, 8080, 8899, 2020...)")
     ap.add_argument("-u", "--user")
     ap.add_argument("-P", "--password", help="sinon variable ONVIF_PASSWORD, sinon invite interactive")
     ap.add_argument("--https", action="store_true")
@@ -234,6 +167,8 @@ def main():
         ap.error("--yes-reset nécessite --factory-reset")
     if requested_admin and args.scan is not None:
         ap.error("les opérations d'administration s'appliquent à un seul équipement, pas à --scan")
+    if requested_tests and args.scan is not None:
+        ap.error("les tests fonctionnels s'appliquent à un seul équipement, pas à --scan")
     if requested_admin and requested_tests:
         ap.error("ne pas combiner les opérations d'administration et les tests fonctionnels dans la même exécution")
     if (requested_admin or requested_tests) and args.format == "frigate":
@@ -285,7 +220,7 @@ def main():
     # Conserver l'information indiquant si le port a été explicitement fourni.
     args.port_explicit = args.port is not None
     if args.port is None:
-        args.port = 80
+        args.port = 443 if args.https else 80
     password = args.password or os.environ.get("ONVIF_PASSWORD")
     if args.user and password is None:
         password = getpass.getpass(f"Mot de passe ONVIF de {args.user} : ")
@@ -296,6 +231,16 @@ def main():
     scheme = "https" if args.https else "http"
     device_url = args.device_url or f"{scheme}://{fmt_host(args.host)}:{args.port}/onvif/device_service"
     cl = Client(args.user, password, args.timeout, args.insecure, args.debug)
+    if args.user:
+        # Protection anti-verrouillage : au plus MAX_AUTH_FAILURES refus d'authentification, puis arrêt.
+        cl.max_auth_failures = MAX_AUTH_FAILURES
+        status, msg = check_access(cl, device_url)
+        if status == "auth":
+            print(f"Erreur : {msg}", file=sys.stderr)
+            print(f"Authentification refusée après {cl.auth_failures} essai(s) : arrêt pour éviter de verrouiller "
+                  "le compte. Vérifier l'identifiant, le mot de passe et les droits du compte ONVIF "
+                  "(il peut différer du compte de l'interface web).", file=sys.stderr)
+            return 2
     if requested_tests:
         # Un déplacement physique exige une confirmation indépendante de l'option CLI.
         if args.test_ptz_active:
@@ -310,19 +255,10 @@ def main():
                 cl.allow_active_ptz = True
         # Les options enrichissent l'inventaire de capacités ; aucune configuration n'est modifiée.
         args.options = True
-        try:
-            common.progress(f"Démarrage de la campagne sur {args.host}:{args.port} (service ONVIF)")
-            rep = collect(args, cl, args.host, device_url)
-            report = run_capability_tests(cl, rep, args)
-        except OnvifHttpNotFoundError as exc:
-            print("\nERREUR HTTP 404 : l'endpoint ONVIF n'a pas été trouvé.", file=sys.stderr)
-            print(f"Requête concernée : {exc}", file=sys.stderr)
-            print("La campagne de tests est interrompue pour éviter de produire un rapport incomplet.", file=sys.stderr)
-            print("Vérifie le port TCP ONVIF de la caméra, puis relance en le précisant explicitement avec -p.", file=sys.stderr)
-            print("Exemple :", file=sys.stderr)
-            print(f"  python3 {os.path.basename(sys.argv[0])} {args.host} -p PORT -u {args.user or 'UTILISATEUR'} --test-all", file=sys.stderr)
-            print("Remplace PORT par le port TCP ONVIF réel (et ajoute les autres options souhaitées).", file=sys.stderr)
-            return 2
+        # Un HTTP 404 est traité par main() : la campagne s'arrête sans produire de rapport incomplet.
+        common.progress(f"Démarrage de la campagne sur {args.host}:{args.port} (service ONVIF)")
+        rep = collect(args, cl, args.host, device_url)
+        report = run_capability_tests(cl, rep, args)
         common.progress("Préparation des résultats et des rapports")
         for stream in rep.get("streams", []):
             stream.pop("rtsp_uri_raw", None)  # secrets only kept in memory during the RTSP probe
@@ -348,7 +284,11 @@ def main():
         if args.factory_reset:
             if not args.yes_reset:
                 expected = args.host
-                typed = input(f"ATTENTION : {args.factory_reset.upper()} reset sur {args.host}. Saisir exactement {expected!r} pour confirmer : ")
+                try:
+                    typed = input(f"ATTENTION : {args.factory_reset.upper()} reset sur {args.host}. "
+                                  f"Saisir exactement {expected!r} pour confirmer : ")
+                except EOFError:  # entrée non interactive : jamais de reset sans confirmation explicite
+                    typed = ""
                 if typed != expected:
                     print("Réinitialisation annulée.", file=sys.stderr)
                     return 2

@@ -1,5 +1,17 @@
 from __future__ import annotations
-from .common import *
+
+import base64
+import datetime as dt
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import socket
+import time
+import urllib.parse
+from xml.sax.saxutils import escape
+
 from .common import (
     OnvifError,
     TEST_STATUS,
@@ -7,13 +19,12 @@ from .common import (
     __version__,
     aslist,
     g,
+    progress,
     rehost,
     tofloat,
     txt,
 )
-from .management import (
-    _flatten,
-)
+from .management import _flatten
 
 # --------------------------------------------------------------------------
 # Moteur générique de validation des capacités
@@ -44,7 +55,7 @@ def _rtsp_request(uri, method, headers=None, timeout=4.0, credentials=None):
         return {"status": None, "error": "URI RTSP invalide"}
     port = parsed.port or 554
     target = urllib.parse.urlunsplit(("rtsp", parsed.netloc, parsed.path or "/", parsed.query, ""))
-    base_headers = {"CSeq": "1", "User-Agent": "onvif_streams/1.11.0"}
+    base_headers = {"CSeq": "1", "User-Agent": f"onvif_streams/{__version__}"}
     if method == "DESCRIBE":
         base_headers["Accept"] = "application/sdp"
     if headers:
@@ -104,9 +115,10 @@ def _rtsp_request(uri, method, headers=None, timeout=4.0, credentials=None):
             params[match.group(1).lower()] = match.group(2) or match.group(3)
         realm, nonce = params.get("realm"), params.get("nonce")
         qops = params.get("qop", "")
-        if not realm or not nonce or (qops and "auth" not in qops.lower().split(",")):
+        if not realm or not nonce or (qops and "auth" not in [q.strip() for q in qops.lower().split(",")]):
             return result
-        digest_uri = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+        # RFC 2617 §3.2.2 : « uri » est le Request-URI de la requête, soit l'URL RTSP absolue.
+        digest_uri = target
         ha1 = hashlib.md5(f"{username}:{realm}:{password}".encode()).hexdigest()
         ha2 = hashlib.md5(f"{method}:{digest_uri}".encode()).hexdigest()
         if qops:
@@ -373,18 +385,26 @@ def test_audio(cl, rep, duplex=False, window=0):
                                 {"service": svc, "operation": "GetAudioEncoderConfigurationOptions",
                                  "token": token, "status": "unavailable", "detail": err})
     sdp_tracks = []
+    # URI brute (non masquée, conservée en mémoire) : la version masquée contient « *** » à la place
+    # du mot de passe et échouerait sur les caméras qui placent leurs identifiants dans l'URI.
+    # Media1 et Media2 exposent souvent la même URI : un seul sondage par URI distincte.
+    probed_uris = {}
     for stream in rep.get("streams", []):
-        uri = stream.get("rtsp_uri")
+        uri = stream.get("rtsp_uri_raw") or stream.get("rtsp_uri")
         if uri:
-            progress(f"Audio : inspection des pistes SDP du flux {stream.get('name') or stream.get('token') or 'inconnu'}")
-            desc = _rtsp_request(uri, "DESCRIBE", {"CSeq": "2"}, credentials=_rtsp_credentials_for_target(cl, rep, uri))
-            if desc.get("status") == 200:
-                sdp_tracks.append(_sdp_summary(desc.get("body", "")))
-            back_desc = _rtsp_request(uri, "DESCRIBE", {"CSeq": "3", "Require": "www.onvif.org/ver20/backchannel"}, credentials=_rtsp_credentials_for_target(cl, rep, uri))
-            if back_desc.get("status") == 200:
-                back_summary = _sdp_summary(back_desc.get("body", ""))
-                if back_summary["backchannel_candidates"]:
-                    sdp_tracks.append(back_summary)
+            probed_uris.setdefault(uri, stream)
+    for uri, stream in probed_uris.items():
+        progress(f"Audio : inspection des pistes SDP du flux {stream.get('name') or stream.get('token') or 'inconnu'}")
+        credentials = _rtsp_credentials_for_target(cl, rep, uri)
+        desc = _rtsp_request(uri, "DESCRIBE", {"CSeq": "2"}, credentials=credentials)
+        if desc.get("status") == 200:
+            sdp_tracks.append(_sdp_summary(desc.get("body", "")))
+        back_desc = _rtsp_request(uri, "DESCRIBE", {"CSeq": "3", "Require": "www.onvif.org/ver20/backchannel"},
+                                  credentials=credentials)
+        if back_desc.get("status") == 200:
+            back_summary = _sdp_summary(back_desc.get("body", ""))
+            if back_summary["backchannel_candidates"]:
+                sdp_tracks.append(back_summary)
     audio_tracks = sum(x["audio_tracks"] for x in sdp_tracks)
     if src_count or audio_tracks:
         results.append(test_result("audio", "Audio entrant / microphone", "PARTIAL",
