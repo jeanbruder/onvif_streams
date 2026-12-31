@@ -1,5 +1,11 @@
 from __future__ import annotations
-from .common import *
+
+import ipaddress
+import re
+import textwrap
+import urllib.parse
+from xml.sax.saxutils import escape
+
 from .common import (
     OnvifError,
     aslist,
@@ -15,17 +21,24 @@ def _xml(tag, value):
     return f"<{tag}>{escape(str(value))}</{tag}>"
 
 
-def _host_xml(host):
-    """Construit un tt:NetworkHost ONVIF à partir d'une IPv4/IPv6 ou d'un DNS."""
+_HOSTNAME_RE = re.compile(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?")
+
+
+def _network_host(host, what):
+    """Retourne (type, champ) ONVIF d'un tt:NetworkHost : IPv4, IPv6 ou nom DNS."""
     try:
         ip = ipaddress.ip_address(host)
-    except ValueError:
-        if not re.fullmatch(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", host):
-            raise ValueError(f"serveur NTP invalide : {host!r}")
-        kind, field = "DNS", "DNSname"
-    else:
-        kind, field = ("IPv4", "IPv4Address") if ip.version == 4 else ("IPv6", "IPv6Address")
-    return f"<tds:NTPManual><tt:Type>{kind}</tt:Type>{_xml('tt:'+field, host)}</tds:NTPManual>"
+    except ValueError as exc:
+        if not _HOSTNAME_RE.fullmatch(host):
+            raise ValueError(f"{what} invalide : {host!r}") from exc
+        return "DNS", "DNSname"
+    return ("IPv4", "IPv4Address") if ip.version == 4 else ("IPv6", "IPv6Address")
+
+
+def _host_xml(host):
+    """Construit un tt:NetworkHost ONVIF à partir d'une IPv4/IPv6 ou d'un DNS."""
+    kind, field = _network_host(host, "serveur NTP")
+    return f"<tds:NTPManual><tt:Type>{kind}</tt:Type>{_xml('tt:' + field, host)}</tds:NTPManual>"
 
 
 def _first_dict(value):
@@ -42,12 +55,8 @@ def _flatten(value, prefix="", limit=180):
     out = []
     if isinstance(value, dict):
         for k, v in value.items():
-            if k.startswith("@") or k == "#text":
-                key = f"{prefix}.{k}" if prefix else k
-                out.extend(_flatten(v, key, limit))
-            else:
-                key = f"{prefix}.{k}" if prefix else k
-                out.extend(_flatten(v, key, limit))
+            key = f"{prefix}.{k}" if prefix else k
+            out.extend(_flatten(v, key, limit))
     elif isinstance(value, list):
         for i, v in enumerate(value[:20]):
             out.extend(_flatten(v, f"{prefix}[{i}]", limit))
@@ -376,20 +385,20 @@ def configure_ipv4(cl, device_url, address, gateway=None):
     token = selected["@token"]
     if address.lower() == "dhcp":
         config = "<tt:DHCP>true</tt:DHCP>"
-    else:
+    else:  # schéma ONVIF IPv4NetworkInterfaceSetConfiguration : Manual puis DHCP
         try:
             iface = ipaddress.ip_interface(address)
         except ValueError as exc:
             raise ValueError("adresse statique attendue au format IPv4/prefixe, ex. 192.168.1.20/24") from exc
         if iface.version != 4:
             raise ValueError("seule une adresse IPv4 est prise en charge par cette commande")
-        config = ("<tt:DHCP>false</tt:DHCP><tt:Manual>"
+        config = ("<tt:Manual>"
                   f"<tt:Address>{iface.ip}</tt:Address><tt:PrefixLength>{iface.network.prefixlen}</tt:PrefixLength>"
-                  "</tt:Manual>")
+                  "</tt:Manual><tt:DHCP>false</tt:DHCP>")
     inner = (f"<tds:InterfaceToken>{escape(token)}</tds:InterfaceToken>"
              f"<tds:NetworkInterface><tt:Enabled>{_bool_text(g(selected, 'Enabled', default=True))}</tt:Enabled>"
              f"<tt:IPv4><tt:Enabled>{_bool_text(g(selected, 'IPv4', 'Enabled', default=True))}</tt:Enabled>"
-             f"<tt:Config>{config}</tt:Config></tt:IPv4></tds:NetworkInterface>")
+             f"{config}</tt:IPv4></tds:NetworkInterface>")
     result = cl.call(device_url, "tds", "SetNetworkInterfaces", inner)
     if gw:
         cl.call(device_url, "tds", "SetNetworkDefaultGateway", f"<tds:IPv4Address>{gw}</tds:IPv4Address>")
@@ -405,7 +414,7 @@ def configure_gateway(cl, device_url, gateway):
 
 def configure_hostname(cl, device_url, hostname):
     hostname = hostname.strip()
-    if not re.fullmatch(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", hostname):
+    if not _HOSTNAME_RE.fullmatch(hostname):
         raise ValueError("nom d'hôte invalide")
     cl.call(device_url, "tds", "SetHostname", _xml("tds:Name", hostname))
 
@@ -415,14 +424,7 @@ def configure_dns(cl, device_url, servers, from_dhcp=False):
         raise ValueError("indiquer au moins un DNS avec --set-dns, ou utiliser --dns-dhcp")
     hosts = []
     for host in servers:
-        try:
-            ip = ipaddress.ip_address(host)
-        except ValueError:
-            if not re.fullmatch(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", host):
-                raise ValueError(f"serveur DNS invalide : {host!r}")
-            kind, field = "DNS", "DNSname"
-        else:
-            kind, field = ("IPv4", "IPv4Address") if ip.version == 4 else ("IPv6", "IPv6Address")
+        kind, field = _network_host(host, "serveur DNS")
         hosts.append(f"<tds:DNSManual><tt:Type>{kind}</tt:Type>{_xml('tt:'+field, host)}</tds:DNSManual>")
     inner = f"<tds:FromDHCP>{_bool_text(from_dhcp)}</tds:FromDHCP>" + "".join(hosts)
     cl.call(device_url, "tds", "SetDNS", inner)

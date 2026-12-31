@@ -1,5 +1,25 @@
 from __future__ import annotations
-from .common import *
+
+import argparse
+import errno
+import ipaddress
+import os
+import re
+import select
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
+
 from .common import (
     Client,
     DEFAULT_SCAN_PORTS,
@@ -21,9 +41,7 @@ from .common import (
     to_py,
     txt,
 )
-from .inventory import (
-    collect,
-)
+from .inventory import collect
 
 # --------------------------------------------------------------------------
 # Réseau local : interfaces, ARP, fabricants (OUI)
@@ -384,8 +402,13 @@ def rtsp_probe(ip, port, timeout):
     return {"port": port, "status": first.strip(), "server": hdr.get("server"), "public": hdr.get("public")}
 
 
+_BANNER_CTX = []
+
+
 def http_banner(ip, port, timeout):
-    ctx = make_insecure_ctx()
+    if not _BANNER_CTX:  # contexte TLS créé une fois, pas à chaque port sondé
+        _BANNER_CTX.append(make_insecure_ctx())
+    ctx = _BANNER_CTX[0]
     for scheme in (("https", "http") if port in TLS_PORTS else ("http", "https")):
         req = urllib.request.Request(f"{scheme}://{fmt_host(ip)}:{port}/", headers={"User-Agent": "onvif_streams"})
         try:
@@ -519,7 +542,15 @@ def device_details(d, args, user, password):
         d["detail_message"] = msg
         return
     ns = argparse.Namespace(force_host=args.force_host, options=args.options)
-    rep = collect(ns, cl, d["ip"], url)
+    try:
+        rep = collect(ns, cl, d["ip"], url)
+    except OnvifError as exc:
+        # Une caméra en erreur (ex. HTTP 404 sur un service) ne doit pas faire perdre tout le scan.
+        d["detail_status"] = "collect_error"
+        d["detail_message"] = str(exc)
+        return
+    for stream in rep.get("streams", []):
+        stream.pop("rtsp_uri_raw", None)  # secret en mémoire uniquement ; inutile hors campagne de tests
     if cl.max_auth_failures is not None and cl.auth_failures >= cl.max_auth_failures:
         rep["errors"] = [e for e in rep["errors"] if "abandon" not in e]
         rep["errors"].append(f"{cl.auth_failures} refus d'authentification : collecte interrompue pour éviter "
@@ -570,7 +601,9 @@ def scan_lan(args, user, password):
             except (ValueError, OnvifError):
                 notes.append(f"XAddr WS-Discovery invalide ignoré pour {r['ip']}")
                 continue
-            if announced_port and announced_port not in open_ports.get(r["ip"], []) and tcp_state(r["ip"], announced_port, args.connect_timeout) == "open":
+            known = open_ports.get(r["ip"], [])
+            if (announced_port and announced_port not in known
+                    and tcp_state(r["ip"], announced_port, args.connect_timeout) == "open"):
                 open_ports.setdefault(r["ip"], []).append(announced_port)
     log(f"{len(alive)} hôte(s) joignable(s) en TCP, {len(wsd)} réponse(s) WS-Discovery")
 
@@ -580,7 +613,7 @@ def scan_lan(args, user, password):
     def work(ip):
         try:
             return analyze_host(ip, open_ports.get(ip, []), wsd.get(ip), probe_timeout)
-        except Exception as e:  # un équipement bizarre ne doit pas faire échouer tout le scan
+        except Exception as e:  # noqa: BLE001 - un équipement bizarre ne doit pas faire échouer tout le scan
             return {"ip": ip, "error": str(e), "wsd": None, "onvif": None, "rtsp": None, "http401": False}
 
     with ThreadPoolExecutor(max_workers=16) as ex:

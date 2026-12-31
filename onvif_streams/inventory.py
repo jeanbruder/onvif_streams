@@ -1,13 +1,16 @@
 from __future__ import annotations
+
+import re
+import urllib.parse
+from xml.sax.saxutils import escape
+
 from . import common
-from .common import *
 from .common import (
     MEDIA1_NS,
     MEDIA2_NS,
     OnvifError,
     OnvifHttpNotFoundError,
     REPAIRED,
-    SHOW_SECRETS,
     aslist,
     clean_uri,
     g,

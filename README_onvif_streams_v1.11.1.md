@@ -1,6 +1,10 @@
-# onvif_streams 1.11.0
+# onvif_streams 1.11.1
 
 Outil Python d'inventaire, de découverte et de test des équipements ONVIF/RTSP. Cette version enrichit le rapport HTML avec une synthèse par famille de capacités et des conseils d'utilisation ou de correction fondés sur les résultats observés.
+
+## Nouveautés 1.11.1
+
+Version de correction : compatibilité réelle Python 3.8+, sortie JSON du scan sans mot de passe, scan résistant aux erreurs d'une caméra, protection anti-verrouillage en collecte simple, Digest RTSP conforme. Détail dans le fichier CHANGELOG.
 
 ## Nouveautés 1.11.0
 
@@ -18,7 +22,7 @@ Les recommandations sont indicatives et conditionnelles. Le programme ne modifie
 ## Exemple
 
 ```bash
-python3 onvif_streams_v1.11.0.py 192.168.0.122 \
+python3 onvif_streams_v1.11.1.py 192.168.0.122 \
   -p 8899 -u admin --test-all \
   --format json -o camera-tests.json \
   --html-report camera-tests.html
@@ -40,12 +44,12 @@ Le port `-p` est le port TCP ONVIF, distinct du port RTSP (souvent 554). Le mot 
 
 ## Installation et exécution
 
-Python 3.8 ou supérieur, bibliothèque standard uniquement. Extraire le ZIP en conservant le dossier `onvif_streams/` à côté du lanceur.
+Python 3.8 ou supérieur (testé de 3.8 à 3.13), bibliothèque standard uniquement. Sur certains systèmes, `python` désigne encore Python 2 : utiliser `python3`. Extraire le ZIP en conservant le dossier `onvif_streams/` à côté du lanceur.
 
 ```bash
-python3 onvif_streams_v1.11.0.py --help
-python3 onvif_streams_v1.11.0.py --version
-python3 test_onvif_streams_v1.11.0.py
+python3 onvif_streams_v1.11.1.py --help
+python3 onvif_streams_v1.11.1.py --version
+python3 test_onvif_streams_v1.11.1.py
 ```
 
 Ou :
@@ -65,7 +69,9 @@ python3 -m onvif_streams --help
 
 ## Sécurité
 
-- Éviter de placer les mots de passe dans la ligne de commande.
+- Éviter de placer les mots de passe dans la ligne de commande (invite interactive ou variable `ONVIF_PASSWORD`).
+- Ne pas publier les sorties JSON/HTML d'une vraie caméra : elles contiennent notamment numéro de série, adresses MAC, adresses IP internes et nom du compte.
+- Au plus 3 refus d'authentification par caméra, puis arrêt, pour ne pas verrouiller le compte.
 - `--show-secrets` désactive le masquage dans les sorties classiques ; ne pas partager ces sorties.
 - Le rapport HTML applique son propre masquage des secrets.
 - Le mode `--debug` peut afficher des échanges contenant des données sensibles.

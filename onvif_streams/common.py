@@ -1,70 +1,37 @@
+"""Socle commun d'onvif_streams : client SOAP/WS-Security, utilitaires XML, URL et constantes.
+
+ONVIF n'est pas défini par des RFC mais par ses propres spécifications WSDL/XSD, qui s'appuient sur :
+  - SOAP 1.2 (W3C) au-dessus de HTTP(S) ;
+  - WS-Security UsernameToken, PasswordDigest (OASIS) ;
+  - WS-Discovery (OASIS), SOAP-over-UDP multicast 239.255.255.250:3702 ;
+  - HTTP Digest (RFC 7616 / RFC 2617) en repli ;
+  - services Device (ver10/device), Media1 (ver10/media) et Media2 (ver20/media, requis pour H.265) ;
+  - URL RTSP (RFC 2326 / RFC 7826) pour les flux.
+
+Dépendances : aucune (bibliothèque standard, Python >= 3.8).
+"""
 from __future__ import annotations
-
-#!/usr/bin/env python3
-"""
-onvif_streams.py - Interroge une caméra ONVIF et liste toutes les informations
-disponibles sur ses flux (profils, codecs, résolutions, débits, URI RTSP,
-snapshots...) pour les réutiliser dans Frigate / go2rtc.
-
-Dépendances : aucune (bibliothèque standard Python >= 3.8).
-
-Standards réellement utilisés (ONVIF n'est pas défini par des RFC, mais par ses
-propres spécifications WSDL/XSD, qui s'appuient sur d'autres normes) :
-  - SOAP 1.2 (W3C) au-dessus de HTTP(S)
-  - WS-Security UsernameToken, PasswordDigest (OASIS)
-  - WS-Discovery (OASIS), SOAP-over-UDP multicast 239.255.255.250:3702
-  - HTTP Digest (RFC 7616 / RFC 2617) en repli
-  - Services ONVIF : Device (ver10/device), Media (ver10/media, "Media1"),
-    Media2 (ver20/media, requis pour H.265)
-  - Les URI obtenues sont des URL RTSP (RFC 2326 / RFC 7826)
-
-Recherche automatique (--scan) : WS-Discovery multicast sur chaque interface + sondes unicast,
-balayage TCP des ports usuels, GetSystemDateAndTime anonyme (appel pré-authentification de la spécification
-Device), OPTIONS RTSP (RFC 2326 / 7826), bannière HTTP, MAC via la table ARP, fabricant via une base OUI locale.
-Aucun mot de passe n'est deviné : seuls les identifiants fournis par -u/-P sont envoyés, uniquement aux
-équipements ayant répondu en ONVIF, avec un plafond de 3 refus par caméra (anti-verrouillage de compte).
-
-Exemples :
-  ./onvif_streams.py --scan -o cameras.txt                   (enregistre le résultat dans un fichier)
-  ./onvif_streams.py --scan                                  (sous-réseaux locaux, sans identifiants)
-  ./onvif_streams.py --scan 192.168.0.0/24 -u admin --format frigate -o cameras.yml
-  ./onvif_streams.py --discover
-  ./onvif_streams.py 192.168.1.50 -u admin            (mot de passe demandé)
-  ./onvif_streams.py 192.168.1.50 -p 2020 -u cam -P secret --format json
-  ./onvif_streams.py 192.168.1.50 -u admin --format frigate --options
-  ./onvif_streams.py 192.168.1.50 -u admin --config-list
-  ./onvif_streams.py 192.168.1.50 -u admin --ntp 192.168.1.1 --ntp time.cloudflare.com
-  ./onvif_streams.py 192.168.1.50 -u admin --set-ip 192.168.1.50/24 --gateway 192.168.1.1
-  ./onvif_streams.py 192.168.1.50 -u admin --config-list
-  ./onvif_streams.py 192.168.1.50 -u admin --set-hostname camera-entree --set-dns 192.168.1.1
-"""
 
 import argparse
 import base64
 import datetime as dt
-import errno
-import getpass
 import hashlib
-import ipaddress
-from itertools import islice
-import json
 import os
 import re
-import select
 import socket
 import ssl
-import subprocess
 import sys
-import threading
-import time
-import textwrap
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 import warnings
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
+
+__version__ = "1.11.1"
 
 PROGRESS_ENABLED = True
+
 
 def progress(message):
     """Affiche une étape de traitement sur stderr sans polluer stdout/JSON."""
@@ -72,9 +39,6 @@ def progress(message):
         stamp = dt.datetime.now().astimezone().strftime("%H:%M:%S")
         print(f"[{stamp}] [EN COURS] {message}", file=sys.stderr, flush=True)
 
-import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
-from xml.sax.saxutils import escape
 
 NS = {
     "tds": "http://www.onvif.org/ver10/device/wsdl",
@@ -93,7 +57,6 @@ MEDIA2_NS = NS["tr2"]
 UTC = dt.timezone.utc
 
 # Certaines caméras mettent identifiant/mot de passe en clair dans l'URI de snapshot.
-__version__ = "1.11.0"
 SHOW_SECRETS = False
 REPAIRED = [0]  # nombre de réponses XML invalides réparées
 _SECRET_PARAM = re.compile(r"(?<=[?&])(pass(?:word|wd)?|pwd|user(?:name)?|token)=[^&]*", re.I)
@@ -238,7 +201,7 @@ def wsse_header(user, password, offset):
     nonce = os.urandom(16)
     created = (dt.datetime.now(UTC) + offset).strftime("%Y-%m-%dT%H:%M:%SZ")
     digest = base64.b64encode(
-        hashlib.sha1(nonce + created.encode() + password.encode()).digest()
+        hashlib.sha1(nonce + created.encode() + password.encode()).digest()  # noqa: S324 (imposé par WS-Security)
     ).decode()
     return (
         '<wsse:Security s:mustUnderstand="1" '
@@ -304,7 +267,7 @@ class Client:
         except urllib.error.HTTPError as e:
             status, raw = e.code, e.read()
         except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
-            raise OnvifError(f"connexion impossible vers {url} : {e}")
+            raise OnvifError(f"connexion impossible vers {url} : {e}") from e
         self.last_raw = raw
         if self.debug:
             print(f"<<< HTTP {status}\n{raw[:4000].decode(errors='replace')}\n", file=sys.stderr)
@@ -355,7 +318,9 @@ class Client:
                 fault and re.search(r"notauthorized|not authorized|authentic", fault, re.I)
             )
             if auth_fail:
-                if m != "none":
+                # Un refus après qu'un mode a déjà été accepté est un manque de droits du compte,
+                # pas un échec de connexion : il ne compte pas dans la protection anti-verrouillage.
+                if m != "none" and self.mode is None:
                     self.auth_failures += 1
                 last = OnvifError(f"{op} : authentification refusée (mode {m}) {fault or ''}".strip())
                 continue
@@ -378,11 +343,14 @@ class Client:
         sdt = g(data, "SystemDateAndTime", default={})
         u = g(sdt, "UTCDateTime")
         if u:
-            cam = dt.datetime(
-                int(g(u, "Date", "Year")), int(g(u, "Date", "Month")), int(g(u, "Date", "Day")),
-                int(g(u, "Time", "Hour")), int(g(u, "Time", "Minute")), int(g(u, "Time", "Second")),
-                tzinfo=UTC,
-            )
+            try:
+                cam = dt.datetime(
+                    int(g(u, "Date", "Year")), int(g(u, "Date", "Month")), int(g(u, "Date", "Day")),
+                    int(g(u, "Time", "Hour")), int(g(u, "Time", "Minute")), int(g(u, "Time", "Second")),
+                    tzinfo=UTC,
+                )
+            except (TypeError, ValueError) as exc:
+                raise OnvifError(f"GetSystemDateAndTime : date caméra illisible ({exc})") from exc
             self.offset = cam - dt.datetime.now(UTC)
         return {
             "type": g(sdt, "DateTimeType"),
@@ -506,4 +474,5 @@ DETAIL_MSG = {
     "partial_auth": "authentification refusée en cours de collecte : résultats partiels",
     "no_onvif_url": "ONVIF non joignable (port inconnu, filtré ou ONVIF désactivé) : détails indisponibles",
     "skipped": "détails non collectés (--no-details)",
+    "collect_error": "collecte ONVIF interrompue par une erreur : résultats absents ou partiels",
 }
