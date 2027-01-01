@@ -216,6 +216,9 @@ def render_html_report(device, report):
         f'<div class="metric"><strong>{int(proof_levels.get(key, 0))}</strong><span>{_e(label)}</span></div>'
         for key, label in proof_labels if proof_levels.get(key, 0)
     )
+    guide = report.get("subscription_guide") or []
+    guide_html = ("<section><h2>Comment s'abonner aux événements de cette caméra</h2><pre>"
+                  + _e(chr(10).join(guide)) + "</pre></section>") if guide else ""
     limitations = report.get("limitations") or []
     limitations_html = "<ul>" + "".join(f"<li>{_e(x)}</li>" for x in limitations) + "</ul>" if limitations else "<p>Aucune limite particulière documentée.</p>"
     capability_rows = _capability_summary(tests)
@@ -243,6 +246,7 @@ dt{{font-size:12px;color:var(--muted)}}dd{{margin:2px 0 0;font-weight:600;overfl
 <section><h2>Identification de l'équipement</h2><dl>{''.join(info) or '<div><dd>Informations non disponibles</dd></div>'}</dl></section>
 <section><h2>Flux détectés</h2>{stream_table}</section>
 <section><h2>Détail des tests ({len(tests)})</h2>{''.join(cards)}</section>
+{guide_html}
 <section><h2>Limites et précautions d'interprétation</h2>{limitations_html}</section>
 <section><h2>Synthèse des capacités</h2><p class="muted">Évaluation par famille, basée uniquement sur les contrôles réellement exécutés.</p>{capability_table}</section>
 <section><h2>Conseils d'utilisation et pistes de correction</h2><p class="muted">Recommandations conditionnelles dérivées des résultats. Aucune modification n'est appliquée automatiquement à la caméra.</p>{advice_html}</section>

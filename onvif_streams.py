@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Point d’entrée de onvif_streams 1.11.1."""
+"""Point d’entrée de onvif_streams."""
 from onvif_streams.cli import main
 
 if __name__ == "__main__":

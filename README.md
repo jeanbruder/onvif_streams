@@ -1,6 +1,30 @@
-# onvif_streams 1.11.1
+# onvif_streams
 
 Outil Python d'inventaire, de découverte et de test des équipements ONVIF/RTSP. Cette version enrichit le rapport HTML avec une synthèse par famille de capacités et des conseils d'utilisation ou de correction fondés sur les résultats observés.
+
+## Nouveautés 1.12.0
+
+Fichiers sans version dans leur nom, et tests d'abonnement aux événements (détection de mouvement). Détail dans le fichier CHANGELOG.
+
+## Tester l'abonnement aux événements (mouvement)
+
+L'URL à utiliser est celle du **service Events** de la caméra, affichée dans le guide du rapport (champ « Events »). Elle est découverte via `GetCapabilities`/`GetServices`, par exemple `http://192.168.0.122:8899/onvif/events_service` (l'adresse réelle dépend de la caméra).
+
+```bash
+# PullPoint : la caméra ne reçoit aucune connexion entrante (recommandé pour commencer)
+python3 onvif_streams.py 192.168.0.122 -p 8899 -u admin --test-motion --detection-window 30
+
+# Push : la caméra envoie les notifications à une URL locale
+python3 onvif_streams.py 192.168.0.122 -p 8899 -u admin --test-push --callback-host 192.168.0.10 --callback-port 5000
+```
+
+Points de vigilance :
+
+- Passer devant la caméra pendant la fenêtre d'écoute : sans mouvement, seul l'état initial (`Initialized`) est reçu.
+- Push : la caméra doit pouvoir joindre l'URL de rappel (pare-feu, réseau Docker en bridge, NAT, VLAN). L'écouteur reste ouvert pendant la fenêtre et refuse toute adresse autre que celle de la caméra.
+- Certaines caméras refusent le filtre de topic ; le script réessaie alors sans filtre.
+- L'abonnement expire au bout d'une minute ; il est renouvelé puis supprimé en fin de test.
+- À ma connaissance, Frigate analyse lui-même la vidéo et n'utilise ONVIF que pour le PTZ ; ces événements servent surtout à d'autres logiciels.
 
 ## Nouveautés 1.11.1
 
@@ -22,7 +46,7 @@ Les recommandations sont indicatives et conditionnelles. Le programme ne modifie
 ## Exemple
 
 ```bash
-python3 onvif_streams_v1.11.1.py 192.168.0.122 \
+python3 onvif_streams.py 192.168.0.122 \
   -p 8899 -u admin --test-all \
   --format json -o camera-tests.json \
   --html-report camera-tests.html
@@ -47,9 +71,9 @@ Le port `-p` est le port TCP ONVIF, distinct du port RTSP (souvent 554). Le mot 
 Python 3.8 ou supérieur (testé de 3.8 à 3.13), bibliothèque standard uniquement. Sur certains systèmes, `python` désigne encore Python 2 : utiliser `python3`. Extraire le ZIP en conservant le dossier `onvif_streams/` à côté du lanceur.
 
 ```bash
-python3 onvif_streams_v1.11.1.py --help
-python3 onvif_streams_v1.11.1.py --version
-python3 test_onvif_streams_v1.11.1.py
+python3 onvif_streams.py --help
+python3 onvif_streams.py --version
+python3 test_onvif_streams.py
 ```
 
 Ou :

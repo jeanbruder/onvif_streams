@@ -1,6 +1,26 @@
-# Changelog — onvif_streams 1.11.1
+# Changelog — onvif_streams
 
-Version de correction et de consolidation, sans changement de syntaxe de la ligne de commande.
+## 1.12.0
+
+### Nouveautés
+
+- Les fichiers ne portent plus la version dans leur nom : `onvif_streams.py`, `test_onvif_streams.py`, `README.md`, `CHANGELOG.md`. La version reste disponible via `--version`. **Si des scripts ou tâches cron appellent `onvif_streams_v1.11.1.py`, il faut mettre à jour le nom.**
+- `--test-motion` : valide un abonnement aux événements par PullPoint (`CreatePullPointSubscription`, `PullMessages`, `SetSynchronizationPoint`, `Renew`, `Unsubscribe`) et indique si un événement de mouvement a été observé pendant `--detection-window` (20 s par défaut).
+- `--test-push` : valide l'abonnement par notification (`Subscribe` avec une URL de rappel locale). L'écouteur temporaire n'accepte que les requêtes provenant de l'adresse de la caméra ; options `--callback-host` et `--callback-port` pour NAT/Docker.
+- `--event-topic TOPIC` (répétable) : impose le topic ONVIF, sans préfixe, par exemple `RuleEngine/CellMotionDetector/Motion`.
+- Le texte, le JSON et le rapport HTML contiennent un guide « Comment s'abonner aux événements de cette caméra » (URL du service Events, topics, étapes, URL de rappel).
+
+### Corrections
+
+- L'inventaire des topics d'événements renvoyait 0 résultat sur les caméras réelles (les feuilles ne portent que des attributs) ; corrigé.
+- `Unsubscribe` était envoyé dans un mauvais espace de noms ; il utilise désormais WS-BaseNotification et les actions SOAP officielles (`Subscribe`, `Renew`, `Unsubscribe`, `SetSynchronizationPoint`).
+
+### Limites
+
+- `--test-motion` et `--test-push` ne font pas partie de `--test-all` (le second ouvre un port d'écoute local).
+- Fonctions validées sur caméras simulées et tests unitaires (Python 3.8 à 3.13), pas encore sur matériel réel.
+
+## 1.11.1
 
 ## Sécurité
 

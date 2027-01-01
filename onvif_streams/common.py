@@ -28,7 +28,7 @@ import warnings
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
-__version__ = "1.11.1"
+__version__ = "1.12.0"
 
 PROGRESS_ENABLED = True
 
@@ -47,6 +47,8 @@ NS = {
     "timg": "http://www.onvif.org/ver20/imaging/wsdl",
     "tptz": "http://www.onvif.org/ver20/ptz/wsdl",
     "tev": "http://www.onvif.org/ver10/events/wsdl",
+    "wsnt": "http://docs.oasis-open.org/wsn/b-2",
+    "wsa": "http://www.w3.org/2005/08/addressing",
     "trc": "http://www.onvif.org/ver10/recording/wsdl",
     "tdio": "http://www.onvif.org/ver10/deviceIO/wsdl",
     "tan": "http://www.onvif.org/ver20/analytics/wsdl",
@@ -188,6 +190,17 @@ class OnvifHttpNotFoundError(OnvifError):
         super().__init__(f"HTTP 404{label} sur {url}")
 
 
+# Actions SOAP officielles des opérations WS-BaseNotification / PullPoint (les autres opérations
+# utilisent « espace de noms/opération », que les caméras acceptent).
+ACTIONS = {
+    ("wsnt", "Subscribe"): "http://docs.oasis-open.org/wsn/bw-2/NotificationProducer/SubscribeRequest",
+    ("wsnt", "Renew"): "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/RenewRequest",
+    ("wsnt", "Unsubscribe"): "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/UnsubscribeRequest",
+    ("tev", "SetSynchronizationPoint"):
+        "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/SetSynchronizationPointRequest",
+}
+
+
 def envelope(body, header=""):
     ns = " ".join(f'xmlns:{k}="{v}"' for k, v in NS.items())
     return (
@@ -297,7 +310,7 @@ class Client:
         return to_py(resp), None
 
     def _exchange(self, url, svc, op, inner, mode):
-        action = f"{NS[svc]}/{op}"
+        action = ACTIONS.get((svc, op), f"{NS[svc]}/{op}")
         body = f"<{svc}:{op}>{inner}</{svc}:{op}>" if inner else f"<{svc}:{op}/>"
         status, raw = self._post(url, action, body, mode)
         if status == 404:
