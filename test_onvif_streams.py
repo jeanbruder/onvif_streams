@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests unitaires de l'architecture modulaire onvif_streams 1.11.1."""
+"""Tests unitaires de l'architecture modulaire onvif_streams 1.12.0."""
 import argparse
 import contextlib
 import hashlib
@@ -17,7 +17,7 @@ from unittest import mock
 from onvif_streams import __version__
 from onvif_streams.common import Client, OnvifHttpNotFoundError, port_number
 from onvif_streams.reports import render_html_report, write_html_report
-from onvif_streams import capabilities, cli, common, discovery, management, rendering
+from onvif_streams import capabilities, cli, common, discovery, events, management, rendering
 
 
 class VersionAndValidationTests(unittest.TestCase):
@@ -38,7 +38,7 @@ class VersionAndValidationTests(unittest.TestCase):
             common.PROGRESS_ENABLED = old
 
     def test_version(self):
-        self.assertEqual(__version__, "1.11.1")
+        self.assertEqual(__version__, "1.12.0")
 
     def test_port_validation(self):
         self.assertEqual(port_number("8899"), 8899)
@@ -66,7 +66,7 @@ class HtmlReportTests(unittest.TestCase):
                          "rtsp_uri": "rtsp://192.0.2.10:554/user=admin_password=topsecret_channel=0&stream=0"}],
         }
         self.report = {
-            "version": "1.11.1", "generated_at": "2026-12-10T12:00:00Z",
+            "version": "1.12.0", "generated_at": "2026-12-10T12:00:00Z",
             "summary": {"PASS": 1, "PARTIAL": 1},
             "evidence_levels": {"ACCESSIBLE": 1, "INCONCLUSIVE": 1},
             "tests": [{"family": "video", "name": "DESCRIBE <script>", "status": "PASS", "status_label": "VALIDÉ",
@@ -120,7 +120,7 @@ class HtmlReportTests(unittest.TestCase):
 
     def test_cli_writes_html_report(self):
         fake_device = {"target": "192.0.2.20", "device": {"Model": "Demo"}, "streams": [], "errors": []}
-        fake_report = {"version": "1.11.1", "target": "192.0.2.20", "generated_at": "2026-12-10T12:00:00Z",
+        fake_report = {"version": "1.12.0", "target": "192.0.2.20", "generated_at": "2026-12-10T12:00:00Z",
                        "summary": {"PASS": 1}, "tests": [{"family": "video", "name": "probe", "status": "PASS",
                        "status_label": "VALIDÉ", "level": "ACCESSIBLE", "level_label": "ACCESSIBLE", "detail": "OK"}],
                        "limitations": []}
@@ -349,6 +349,163 @@ class RegressionTests(unittest.TestCase):
 
     def test_scan_and_tests_are_incompatible(self):
         with mock.patch.object(sys, "argv", ["onvif_streams", "--scan", "--test-all"]), \
+             contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.main()
+
+
+class EventSubscriptionTests(unittest.TestCase):
+    """Abonnement aux événements de mouvement (PullPoint et push) ajouté en 1.12.0."""
+
+    NOTE = {"Topic": {"@Dialect": "x", "#text": "tns1:RuleEngine/CellMotionDetector/Motion"},
+            "Message": {"Message": {"@UtcTime": "2027-01-01T10:00:00Z", "@PropertyOperation": "Changed",
+                                    "Source": {"SimpleItem": [{"@Name": "VideoSource", "@Value": "V0"},
+                                                              {"@Name": "Rule", "@Value": "R"}]},
+                                    "Data": {"SimpleItem": {"@Name": "IsMotion", "@Value": "true"}}}}}
+
+    def test_parse_notification_and_motion_state(self):
+        parsed = events.parse_notification(self.NOTE)
+        self.assertEqual(parsed["topic"], "tns1:RuleEngine/CellMotionDetector/Motion")
+        self.assertEqual(parsed["operation"], "Changed")
+        self.assertEqual(parsed["source"], {"VideoSource": "V0", "Rule": "R"})
+        self.assertIs(events.motion_state(parsed), True)
+        idle = events.parse_notification({"Message": {"Message": {"Data": {"SimpleItem": {
+            "@Name": "IsMotion", "@Value": "false"}}}}})
+        self.assertIs(events.motion_state(idle), False)
+        self.assertIsNone(events.motion_state({"data": {"IsTamper": "true"}}))
+
+    def test_topics_are_found_even_when_leaves_only_have_attributes(self):
+        """Sur une vraie caméra, le TopicSet ne contient que des éléments à attributs : 0 topic trouvé en 1.11.1."""
+        topicset = {"TopicSet": {"RuleEngine": {
+            "CellMotionDetector": {"Motion": {"@topic": "true", "MessageDescription": {
+                "@IsProperty": "true", "Source": {"SimpleItemDescription": {"@Name": "VideoSource", "@Type": "t"}},
+                "Data": {"SimpleItemDescription": {"@Name": "IsMotion", "@Type": "xs:boolean"}}}}},
+            "TamperDetector": {"Tamper": {"@topic": "true", "MessageDescription": {"@IsProperty": "true"}}}}}}
+        cl = mock.Mock()
+        cl.call.return_value = topicset
+        found, error = capabilities._collect_event_topics(cl, "http://c/onvif/event_service")
+        self.assertIsNone(error)
+        self.assertEqual(found, ["RuleEngine/CellMotionDetector/Motion", "RuleEngine/TamperDetector/Tamper"])
+        self.assertEqual(events.motion_topics(found), ["RuleEngine/CellMotionDetector/Motion"])
+
+    def test_clean_topics_drops_field_descriptions(self):
+        paths = ["A/Motion", "A/Motion/MessageDescription/Source/SimpleItemDescription", ""]
+        self.assertEqual(events.clean_topics(paths), ["A/Motion"])
+
+    def test_pullpoint_filter_uses_namespaced_topic_expression(self):
+        calls = []
+
+        class Cam:
+            timeout = 5
+
+            def call(self, url, svc, op, inner=""):
+                calls.append((svc, op, inner))
+                if op == "CreatePullPointSubscription":
+                    return {"SubscriptionReference": {"Address": "http://c/onvif/pp/1"}}
+                if op == "PullMessages":
+                    return {"NotificationMessage": self_note}
+                return {}
+
+        self_note = self.NOTE
+        info = events.pullpoint_session(Cam(), "http://c/onvif/event_service",
+                                        ["RuleEngine/CellMotionDetector/Motion"], 2)
+        create = [c for c in calls if c[1] == "CreatePullPointSubscription"][0][2]
+        self.assertIn("tns1:RuleEngine/CellMotionDetector/Motion", create)
+        self.assertIn(events.TOPIC_DIALECT, create)
+        ET.fromstring('<r xmlns:tev="a" xmlns:wsnt="b">' + create + "</r>")
+        self.assertEqual([c[:2] for c in calls if c[0] == "wsnt"], [("wsnt", "Renew"), ("wsnt", "Unsubscribe")])
+        self.assertTrue(info["motion_seen"])
+        self.assertEqual(info["unsubscribe"], "ok")
+
+    def test_pullpoint_retries_without_filter_when_camera_refuses_it(self):
+        creations = []
+
+        class Cam:
+            timeout = 5
+
+            def call(self, url, svc, op, inner=""):
+                if op == "CreatePullPointSubscription":
+                    creations.append(inner)
+                    if "TopicExpression" in inner:
+                        raise common.OnvifError("InvalidFilter")
+                    return {"SubscriptionReference": {"Address": "http://c/pp"}}
+                return {}
+
+        info = events.pullpoint_session(Cam(), "http://c/ev", ["X/Motion"], 1)
+        self.assertEqual(len(creations), 2)
+        self.assertFalse(info["filtered"])
+        self.assertIn("InvalidFilter", info["filter_fallback"])
+
+    def test_pullpoint_always_unsubscribes_even_when_pull_fails(self):
+        seen = []
+
+        class Cam:
+            timeout = 5
+
+            def call(self, url, svc, op, inner=""):
+                seen.append(op)
+                if op == "CreatePullPointSubscription":
+                    return {"SubscriptionReference": {"Address": "http://c/pp"}}
+                if op == "PullMessages":
+                    raise common.OnvifError("boom")
+                return {}
+
+        info = events.pullpoint_session(Cam(), "http://c/ev", [], 1)
+        self.assertIn("Unsubscribe", seen)
+        self.assertTrue(any("PullMessages" in e for e in info["errors"]))
+
+    def test_official_soap_actions_for_subscription_manager(self):
+        self.assertTrue(common.ACTIONS[("wsnt", "Unsubscribe")].endswith("SubscriptionManager/UnsubscribeRequest"))
+        self.assertTrue(common.ACTIONS[("wsnt", "Renew")].endswith("SubscriptionManager/RenewRequest"))
+        client = Client(None, None)
+        client._post = mock.Mock(return_value=(200, b""))
+        client._exchange("http://c/x", "wsnt", "Unsubscribe", "", "none")
+        self.assertEqual(client._post.call_args[0][1], common.ACTIONS[("wsnt", "Unsubscribe")])
+
+    def test_push_receiver_accepts_only_the_camera(self):
+        import http.client
+        body = (b'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>'
+                b'<wsnt:Notify xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2" xmlns:tt="t"><wsnt:NotificationMessage>'
+                b'<wsnt:Topic>tns1:M</wsnt:Topic><wsnt:Message><tt:Message PropertyOperation="Changed"><tt:Data>'
+                b'<tt:SimpleItem Name="IsMotion" Value="true"/></tt:Data></tt:Message></wsnt:Message>'
+                b'</wsnt:NotificationMessage></wsnt:Notify></s:Body></s:Envelope>')
+        receiver = events.PushReceiver("127.0.0.1", 0, "127.0.0.1")
+        receiver.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", receiver.port, timeout=3)
+            conn.request("POST", "/onvif-events", body=body)
+            self.assertEqual(conn.getresponse().status, 200)
+            conn.request("POST", "/onvif-events", body=b"<pas du xml")
+            self.assertEqual(conn.getresponse().status, 400)
+            receiver.camera_ip = "127.0.0.9"  # désormais, ce client n'est plus « la caméra »
+            conn = http.client.HTTPConnection("127.0.0.1", receiver.port, timeout=3)
+            conn.request("POST", "/onvif-events", body=body)
+            self.assertEqual(conn.getresponse().status, 403)
+        finally:
+            receiver.stop()
+        self.assertEqual(len(receiver.messages), 1)
+        self.assertIs(events.motion_state(receiver.messages[0]), True)
+        self.assertEqual(receiver.rejected, 1)
+
+    def test_push_without_callback_gives_actionable_failure(self):
+        info = {"mode": "push", "created": True, "messages": [], "message_count": 0, "motion_seen": False,
+                "states_seen": False, "errors": [], "unsubscribe": "ok", "filtered": True, "rejected": 0,
+                "callback_url": "http://192.0.2.1:5000/onvif-events", "subscription_url": "http://c/sub"}
+        results = capabilities._motion_results(info, ["A/Motion"], 20, "Push")
+        failed = [r for r in results if r["status"] == "FAIL"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("pare-feu", failed[0]["detail"])
+        self.assertIn("--callback-host", failed[0]["detail"])
+
+    def test_guide_names_the_urls(self):
+        pull = {"event_url": "http://c:8899/onvif/event_service", "subscription_url": "http://c:8899/onvif/pp/1"}
+        push = {"event_url": pull["event_url"], "callback_url": "http://192.168.0.10:5000/onvif-events"}
+        text = "\n".join(events.build_guide(pull, push, ["RuleEngine/CellMotionDetector/Motion"]))
+        for expected in (pull["event_url"], pull["subscription_url"], push["callback_url"],
+                         "tns1:RuleEngine/CellMotionDetector/Motion", "CreatePullPointSubscription", "Renew"):
+            self.assertIn(expected, text)
+
+    def test_cli_rejects_subscription_tests_with_scan(self):
+        with mock.patch.object(sys, "argv", ["onvif_streams", "--scan", "--test-push"]), \
              contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.main()
 

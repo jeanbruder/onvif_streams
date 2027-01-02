@@ -12,5 +12,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python test_onvif_streams_v1.11.1.py
-      - run: python onvif_streams_v1.11.1.py --version
+      - run: python test_onvif_streams.py
+      - run: python onvif_streams.py --version

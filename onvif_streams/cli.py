@@ -127,6 +127,11 @@ def _main():
     tg.add_argument("--test-audio-duplex", action="store_true", help="évalue les indices de bidirectionnalité audio et le backchannel")
     tg.add_argument("--test-detection", action="store_true", help="inventorie les analyses et écoute les événements de détection")
     tg.add_argument("--test-events", action="store_true", help="teste les topics et la souscription PullPoint")
+    tg.add_argument("--test-motion", action="store_true", help="valide l'abonnement PullPoint aux événements de mouvement et explique les URL à utiliser")
+    tg.add_argument("--test-push", action="store_true", help="valide l'abonnement Subscribe (push) : ouvre une URL de rappel locale que la caméra doit pouvoir joindre")
+    tg.add_argument("--event-topic", action="append", metavar="TOPIC", help="topic ONVIF à demander, sans préfixe (ex. RuleEngine/CellMotionDetector/Motion) ; répétable ; par défaut : topics contenant « Motion »")
+    tg.add_argument("--callback-host", metavar="ADRESSE", help="adresse de cette machine communiquée à la caméra pour --test-push (NAT, Docker) ; par défaut : l'adresse locale qui joint la caméra")
+    tg.add_argument("--callback-port", type=port_number, default=0, metavar="PORT", help="port d'écoute local de --test-push (par défaut : choisi automatiquement)")
     tg.add_argument("--test-ptz", action="store_true", help="teste la découverte PTZ sans déplacer la caméra")
     tg.add_argument("--test-imaging", action="store_true", help="teste la lecture des réglages d'image")
     tg.add_argument("--test-network", action="store_true", help="teste la lecture des paramètres réseau et de l'horloge")
@@ -149,11 +154,12 @@ def _main():
                            or args.set_hostname or args.set_dns or args.dns_dhcp
                            or args.change_password or args.factory_reset)
     requested_tests = bool(args.capability_test or args.test_all or args.test_video or args.test_audio
-                           or args.test_audio_duplex or args.test_detection or args.test_events
+                           or args.test_audio_duplex or args.test_detection or args.test_events or args.test_motion or args.test_push
                            or args.test_ptz or args.test_imaging or args.test_network or args.test_ptz_active)
     if args.test_ptz_active and not (args.test_ptz or args.test_all or args.capability_test):
         ap.error("--test-ptz-active nécessite --test-ptz, --test-all ou --capability-test")
-    if args.detection_window and not (args.test_detection or args.test_events or args.test_all or args.capability_test):
+    if args.detection_window and not (args.test_detection or args.test_events or args.test_motion or args.test_push
+                                      or args.test_all or args.capability_test):
         ap.error("--detection-window nécessite un test d'événements ou de détection")
     if args.gateway and not args.set_ip:
         ap.error("--gateway nécessite --set-ip")

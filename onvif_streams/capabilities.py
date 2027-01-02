@@ -24,6 +24,7 @@ from .common import (
     tofloat,
     txt,
 )
+from . import events
 from .management import _flatten
 
 # --------------------------------------------------------------------------
@@ -200,21 +201,25 @@ def _collect_event_topics(cl, event_url):
         return [], error
     topics = []
     root = data.get("TopicSet", data)
+
     def walk(node, prefix=""):
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key.startswith("@"): continue
-                path = f"{prefix}/{key}" if prefix else key
-                if isinstance(value, dict):
-                    walk(value, path)
-                elif isinstance(value, list):
-                    for item in value:
-                        if isinstance(item, dict): walk(item, path)
-                        else: topics.append(path)
-                else:
-                    topics.append(path)
-        elif isinstance(node, list):
-            for item in node: walk(item, prefix)
+        # Un topic est un nœud marqué wstop:topic="true" ou décrit par un MessageDescription ; ses
+        # feuilles ne portent que des attributs, d'où l'impossibilité de ne retenir que les feuilles à texte.
+        if isinstance(node, list):
+            for item in node:
+                walk(item, prefix)
+            return
+        if not isinstance(node, dict):
+            if prefix:
+                topics.append(prefix)
+            return
+        if prefix and (str(node.get("@topic", "")).lower() == "true" or "MessageDescription" in node):
+            topics.append(prefix)
+        for key, value in node.items():
+            if key.startswith("@") or key in ("MessageDescription", "#text"):
+                continue
+            walk(value, f"{prefix}/{key}" if prefix else key)
+
     walk(root)
     return sorted(set(topics)), None
 
@@ -262,7 +267,7 @@ def _event_subscription_test(cl, event_url, window=0, label="Écoute événement
                 time.sleep(0.2)
     finally:
         progress("Événements : fermeture de la souscription PullPoint")
-        _soap_test(cl, address, "tev", "Unsubscribe")
+        _soap_test(cl, address, "wsnt", "Unsubscribe")
     evidence = []
     for item in messages:
         topic = txt(g(item, "Topic", default="")) or ""
@@ -497,6 +502,115 @@ def test_events_and_detection(cl, rep, window=0, detection=False):
     return results
 
 
+def _motion_context(cl, rep, topic_override):
+    """URL du service Events et topics de mouvement à demander (None, [], erreur si indisponible)."""
+    event_url = _find_service(_service_map(rep), "/ver10/events/wsdl")
+    if not event_url:
+        return None, [], "Service Events non annoncé."
+    found, error = _collect_event_topics(cl, event_url)
+    topics = list(topic_override) if topic_override else events.motion_topics(found)
+    return event_url, topics, error
+
+
+def _message_evidence(messages, limit=20):
+    return [dict(m, motion=events.motion_state(m)) for m in messages[:limit]]
+
+
+def _motion_results(info, topics, window, prefix):
+    """Résultats communs PullPoint/push : abonnement, réception et mouvement observé."""
+    messages = info["messages"]
+    count = info.get("message_count", len(messages))
+    results = []
+    where = info.get("subscription_url") or info.get("callback_url") or "-"
+    if not info["created"]:
+        results.append(test_result("subscription", f"{prefix} : création de l'abonnement", "FAIL",
+                                   "; ".join(info["errors"]) or "abonnement refusé", [info]))
+        return results
+    filter_note = ""
+    if topics and not info["filtered"]:
+        filter_note = " Le filtre de topics a été refusé par la caméra : écoute sans filtre."
+    results.append(test_result("subscription", f"{prefix} : création de l'abonnement", "PASS",
+                               f"Abonnement créé. Adresse d'abonnement : {where}.{filter_note}",
+                               [{k: info.get(k) for k in ("event_url", "subscription_url", "callback_url",
+                                                          "filter_topics", "filtered", "filter_fallback")}]))
+    if messages:
+        results.append(test_result("subscription", f"{prefix} : réception des notifications", "PASS",
+                                   f"{count} notification(s) reçue(s) sur l'abonnement"
+                                   + (f" (les {len(messages)} premières sont détaillées)." if count > len(messages) else "."),
+                                   _message_evidence(messages), level="VALIDATED"))
+    elif info.get("mode") == "push":
+        hint = ("La caméra n'a pas contacté l'URL de rappel : vérifier le pare-feu de cette machine, le routage "
+                "entre la caméra et cette machine, ou --callback-host/--callback-port (NAT, Docker).")
+        if info.get("rejected"):
+            hint = (f"{info['rejected']} requête(s) reçue(s) d'une autre adresse que la caméra ont été refusées ; "
+                    "vérifier l'adresse utilisée par la caméra pour joindre cette machine.")
+        results.append(test_result("subscription", f"{prefix} : réception des notifications", "FAIL",
+                                   f"Aucune notification reçue en {window}s. {hint}"))
+    else:
+        detail = (f"Aucune notification reçue en {window}s. Beaucoup de caméras n'envoient rien tant qu'aucun "
+                  "mouvement ne survient : bouger devant la caméra pendant l'écoute, puis recommencer.")
+        if info["errors"]:
+            detail = "Lecture impossible : " + info["errors"][0]
+        results.append(test_result("subscription", f"{prefix} : réception des notifications",
+                                   "FAIL" if info["errors"] else "MANUAL", detail))
+    if info.get("mode") == "pullpoint":
+        for key, label in (("sync", "demande d'état courant (SetSynchronizationPoint)"),
+                           ("renew", "prolongation (Renew)")):
+            if info.get(key) is not None:
+                ok = info[key] == "ok"
+                results.append(test_result("subscription", f"{prefix} : {label}", "PASS" if ok else "PARTIAL",
+                                           "Opération acceptée." if ok else
+                                           f"Non acceptée : {info[key]}. "
+                                           + ("Facultatif : l'état courant est normalement envoyé à l'abonnement."
+                                              if key == "sync" else
+                                              "Sans Renew, recréer l'abonnement avant son expiration.")))
+    if info.get("unsubscribe") is not None:
+        ok = info["unsubscribe"] == "ok"
+        results.append(test_result("subscription", f"{prefix} : fermeture (Unsubscribe)", "PASS" if ok else "PARTIAL",
+                                   "Abonnement fermé." if ok else
+                                   f"Non acceptée : {info['unsubscribe']}. L'abonnement expirera seul après 1 minute."))
+    if info.get("motion_seen"):
+        results.append(test_result("subscription", f"{prefix} : mouvement observé", "PASS",
+                                   "Un mouvement (IsMotion=true) a été notifié pendant l'écoute.",
+                                   [m for m in _message_evidence(messages) if m["motion"]], level="VALIDATED"))
+    elif info.get("states_seen"):
+        results.append(test_result("subscription", f"{prefix} : mouvement observé", "MANUAL",
+                                   "L'état courant a été reçu (pas de mouvement). Bouger devant la caméra pendant "
+                                   f"l'écoute (--detection-window, {window}s ici) pour valider le changement d'état."))
+    else:
+        results.append(test_result("subscription", f"{prefix} : mouvement observé", "MANUAL",
+                                   "Aucun état de mouvement reçu : bouger devant la caméra pendant l'écoute."))
+    return results
+
+
+def test_motion_subscription(cl, rep, window=20, topic_override=None):
+    """Valide l'abonnement PullPoint aux événements de mouvement. Retourne (résultats, guide)."""
+    event_url, topics, error = _motion_context(cl, rep, topic_override)
+    if not event_url:
+        return [test_result("subscription", "Abonnement aux événements", "UNAVAILABLE", error)], []
+    results = []
+    if topics:
+        results.append(test_result("subscription", "Topics de mouvement annoncés", "PASS",
+                                   "Topic(s) trouvé(s) : " + ", ".join(topics), [{"topics": topics}]))
+    else:
+        results.append(test_result("subscription", "Topics de mouvement annoncés", "PARTIAL",
+                                   (error + " " if error else "") + "Aucun topic contenant « Motion » : l'abonnement "
+                                   "sera fait sans filtre. Lister les topics avec --test-events ; --event-topic "
+                                   "permet d'en imposer un."))
+    info = events.pullpoint_session(cl, event_url, topics, window)
+    results.extend(_motion_results(info, topics, window, "PullPoint"))
+    return results, events.build_guide(info, None, topics)
+
+
+def test_push_subscription(cl, rep, window=20, topic_override=None, callback_host=None, callback_port=0):
+    """Valide l'abonnement Subscribe avec URL de rappel locale. Retourne (résultats, guide)."""
+    event_url, topics, error = _motion_context(cl, rep, topic_override)
+    if not event_url:
+        return [test_result("subscription", "Abonnement push", "UNAVAILABLE", error)], []
+    info = events.push_session(cl, event_url, topics, window, callback_host, callback_port)
+    return _motion_results(info, topics, window, "Push"), events.build_guide(None, info, topics)
+
+
 def test_ptz(cl, rep, active=False):
     progress("Test PTZ : lecture des nœuds, configurations et presets (sans mouvement)")
     services = _service_map(rep)
@@ -647,6 +761,19 @@ def run_capability_tests(cl, rep, args):
     if all_tests or args.test_events or args.test_detection:
         tests.extend(test_events_and_detection(cl, rep, window=args.detection_window,
                                                detection=bool(args.test_detection or all_tests)))
+    guide = []
+    sub_window = args.detection_window or 20
+    topic_override = getattr(args, "event_topic", None) or None
+    if getattr(args, "test_motion", False):
+        results, lines = test_motion_subscription(cl, rep, sub_window, topic_override)
+        tests.extend(results)
+        guide.extend(lines)
+    if getattr(args, "test_push", False):
+        results, lines = test_push_subscription(cl, rep, sub_window, topic_override,
+                                                getattr(args, "callback_host", None),
+                                                getattr(args, "callback_port", 0) or 0)
+        tests.extend(results)
+        guide.extend(line for line in lines if line not in guide)
     if all_tests or args.test_ptz:
         tests.extend(test_ptz(cl, rep, active=args.test_ptz_active))
     if all_tests or args.test_imaging:
@@ -659,12 +786,13 @@ def run_capability_tests(cl, rep, args):
               for level in ("DECLARED", "ACCESSIBLE", "VALIDATED", "INCONCLUSIVE")}
     return {"version": __version__, "target": rep.get("target"), "generated_at": dt.datetime.now(UTC).isoformat(),
             "method": "ONVIF standard + sondes RTSP ; aucun changement persistant",
-            "summary": counts, "evidence_levels": levels, "tests": tests,
+            "summary": counts, "evidence_levels": levels, "tests": tests, "subscription_guide": guide,
             "limitations": [
                 "Une capacité annoncée n'est pas une capacité opérationnelle.",
                 "Les tests RTSP utilisent Basic/Digest seulement si l'hôte RTSP correspond exactement à la caméra ciblée ; Basic sur RTSP non chiffré expose les identifiants sur le réseau local.",
                 "La présence d'une piste audio ne prouve pas le fonctionnement acoustique du microphone ; ce moteur vérifie l'annonce SDP, pas encore le décodage RTP prolongé.",
                 "La négociation de backchannel ne prouve pas l'émission audio RTP ni le fonctionnement du haut-parleur.",
+                "Un abonnement aux événements prouve que la caméra notifie ; la qualité de sa détection de mouvement (réglage de sensibilité, zones) n'est pas évaluée.",
                 "Les détections humain/animal/véhicule nécessitent une scène de test réelle pendant la fenêtre d'écoute.",
                 "Aucun son de test ni changement de configuration n'est envoyé ; le mouvement PTZ est possible uniquement avec --test-ptz-active et confirmation explicite.",
                 "La transmission audio sortante et le full-duplex RTP ne sont pas encore exercés : le moteur détecte les sorties et négocie/inspecte les indices SDP de backchannel, sans émettre de son.",
@@ -690,6 +818,9 @@ def render_test_report(report):
         for ev in test.get("evidence", [])[:4]:
             rendered = json.dumps(ev, ensure_ascii=False, default=str)
             lines.append("  Preuve : " + (rendered[:900] + ("…" if len(rendered) > 900 else "")))
+    if report.get("subscription_guide"):
+        lines += ["", "Comment s'abonner aux événements de cette caméra :"]
+        lines += ["  " + x if not x.startswith("  ") else x for x in report["subscription_guide"]]
     lines += ["", "Limites :"] + ["  - " + x for x in report.get("limitations", [])]
     return "\n".join(lines)
 
